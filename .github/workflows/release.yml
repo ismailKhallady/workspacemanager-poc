@@ -89,6 +89,7 @@ jobs:
           docker run -d --name app --network prod -p 8080:8080 \
             -e ConnectionStrings__DefaultConnection="Server=sql;Database=WorkSpaceManager;User Id=sa;Password=$pw;TrustServerCertificate=True" \
             -e Keycloak__Authority=http://keycloak:8080 \
+            -e JWT__Secret="${{ secrets.JWT_SECRET }}" \
             $IMAGEN:${{ steps.version.outputs.version }}
           ruta=$([ "${{ matrix.servicio }}" = "gateway" ] && echo "/" || echo "/health")
           for i in $(seq 1 20); do
