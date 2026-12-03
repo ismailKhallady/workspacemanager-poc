@@ -12,9 +12,11 @@ spaces:
 identity:
   - *shared
   - 'services/identity/**'
+  - '.github/workflows/release.yml'   # el despliegue le inyecta JWT__Secret
 audit:
   - *shared
   - 'services/audit/**'
+  - '.github/workflows/release.yml'   # el despliegue le inyecta JWT__Secret
 gateway:
   - *shared
   - 'services/gateway/**'
