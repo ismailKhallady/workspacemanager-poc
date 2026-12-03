@@ -53,7 +53,7 @@ builder.Services.AddDbContext<AuditDbContext>(options =>
 
 // Configure JWT Authentication
 var jwtSettings = builder.Configuration.GetSection("JWT");
-var secretKey = jwtSettings["Secret"] ?? throw new InvalidOperationException("JWT Secret is required");
+var secretKey = jwtSettings["Secret"] is { Length: > 0 } secretoJwt && !secretoJwt.StartsWith('<') ? secretoJwt : throw new InvalidOperationException("JWT__Secret no configurado: definir como variable de entorno");
 var issuer = jwtSettings["Issuer"] ?? "WorkSpaceManager";
 var audience = jwtSettings["Audience"] ?? "WorkSpaceManager-API";
 
