@@ -1,0 +1,25 @@
+# Reglas de gitleaks para WorkSpaceManager: se usan las reglas por defecto
+# y se añaden dos propias, porque las de serie no detectan los secretos de .NET.
+title = "gitleaks WorkSpaceManager"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "dotnet-connection-string-password"
+description = "Contraseña dentro de una cadena de conexión (SQL Server, etc.)"
+regex = '''(?i)(?:password|pwd)\s*=\s*([^;"'\s]{6,})'''
+secretGroup = 1
+keywords = ["password", "pwd"]
+# Marcadores como <definir-en-entorno> o ${VAR} no son secretos
+[rules.allowlist]
+regexTarget = "secret"
+regexes = ['''^<[^>]+>$''', '''^\$\{''']
+
+[[rules]]
+id = "appsettings-secret"
+description = "Secretos en appsettings*.json (JWT, client secrets)"
+regex = '''(?i)"(?:secret|clientsecret|secretkey|apikey)"\s*:\s*"([^"]{8,})"'''
+secretGroup = 1
+path = '''(?i)appsettings.*\.json$'''
+keywords = ["secret", "apikey"]

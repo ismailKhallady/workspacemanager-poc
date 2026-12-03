@@ -1,0 +1,35 @@
+# Recogida periódica de las métricas DORA. Lee la API de Deployments e Issues de GitHub
+# y deja el informe en el resumen de la ejecución y como artefacto JSON.
+name: Métricas DORA
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'   # lunes a las 07:00 (hora peninsular en invierno)
+  workflow_dispatch:
+    inputs:
+      dias:
+        description: Ventana en días
+        default: '30'
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  contents: read
+  deployments: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  dora:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Calcular métricas DORA
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/dora/dora.py --repo ${{ github.repository }} --dias ${{ inputs.dias || '30' }} --json dora.json --md $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dora-${{ github.run_number }}
+          path: dora.json

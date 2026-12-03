@@ -1,0 +1,129 @@
+# Entrega continua: cada merge a main pasa la CI completa y, si todo está en verde, versiona,
+# publica la imagen de cada servicio afectado en GitHub Container Registry y la despliega en el
+# entorno "production". Cada despliegue queda registrado en la API de Deployments de GitHub
+# (fuente de la frecuencia de despliegue, el lead time y el CFR). Si la verificación tras el
+# despliegue falla, se abre automáticamente una incidencia (fuente del MTTR).
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write        # etiquetas de versión
+  packages: write        # imágenes en ghcr.io
+  deployments: write     # registro de despliegues
+  issues: write          # incidencias automáticas
+  security-events: write
+  pull-requests: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  desplegar:
+    name: Desplegar ${{ matrix.servicio }}
+    needs: ci
+    if: needs.ci.outputs.servicios != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1   # despliegues de uno en uno para no mezclar incidencias
+      matrix:
+        servicio: ${{ fromJson(needs.ci.outputs.servicios) }}
+    env:
+      IMAGEN: ghcr.io/${{ github.repository_owner }}/wsm-${{ matrix.servicio }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Calcular versión SemVer
+        id: version
+        run: |
+          v=$(python3 tools/ci/version.py ${{ matrix.servicio }})
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "IMAGEN=${IMAGEN,,}" >> "$GITHUB_ENV"
+          echo "Versión de ${{ matrix.servicio }}: $v"
+      - name: Registrar el despliegue en GitHub (estado in_progress)
+        id: despliegue
+        run: |
+          id=$(jq -n --arg sha "${{ github.sha }}" --arg s "${{ matrix.servicio }}" --arg v "${{ steps.version.outputs.version }}" \
+            '{ref:$sha, environment:"production", task:("deploy:"+$s), auto_merge:false, required_contexts:[],
+              payload:{servicio:$s, version:$v}, description:($s+" "+$v)}' \
+            | gh api repos/${{ github.repository }}/deployments --input - --jq .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          gh api repos/${{ github.repository }}/deployments/$id/statuses -f state=in_progress \
+            -f log_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" > /dev/null
+      - name: Construir y publicar la imagen
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker build -f services/${{ matrix.servicio }}/Dockerfile \
+            -t $IMAGEN:${{ steps.version.outputs.version }} -t $IMAGEN:latest \
+            --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} .
+          docker push $IMAGEN:${{ steps.version.outputs.version }}
+          docker push $IMAGEN:latest
+      - name: SBOM de la imagen publicada
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/out" anchore/syft:v1.18.1 \
+            $IMAGEN:${{ steps.version.outputs.version }} -o cyclonedx-json=/out/sbom-${{ matrix.servicio }}-${{ steps.version.outputs.version }}.cdx.json -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ matrix.servicio }}-${{ steps.version.outputs.version }}
+          path: sbom-*.cdx.json
+      - name: Desplegar en production y verificar (smoke test)
+        run: |
+          # "production" en esta POC es el entorno de ejecución del runner: el servicio se arranca
+          # con su base de datos y se comprueba que responde como lo haría el balanceador.
+          docker network create prod
+          pw="Prod-${{ github.run_id }}-z7!"
+          docker run -d --name sql --network prod -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$pw" mcr.microsoft.com/mssql/server:2022-latest
+          sleep 20
+          docker run -d --name app --network prod -p 8080:8080 \
+            -e ConnectionStrings__DefaultConnection="Server=sql;Database=WorkSpaceManager;User Id=sa;Password=$pw;TrustServerCertificate=True" \
+            -e Keycloak__Authority=http://keycloak:8080 \
+            $IMAGEN:${{ steps.version.outputs.version }}
+          ruta=$([ "${{ matrix.servicio }}" = "gateway" ] && echo "/" || echo "/health")
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080$ruta || true)
+            echo "Intento $i: HTTP $code"
+            if [ "$code" != "000" ] && [ "$code" -lt 500 ]; then ok=1; break; fi
+            sleep 3
+          done
+          docker logs app 2>&1 | tail -20
+          [ "${ok:-0}" = 1 ] || { echo "::error::El servicio no responde tras el despliegue"; exit 1; }
+      - name: Marcar el despliegue como correcto y etiquetar la versión
+        run: |
+          gh api repos/${{ github.repository }}/deployments/${{ steps.despliegue.outputs.id }}/statuses \
+            -f state=success -f environment_url="https://github.com/${{ github.repository }}/pkgs/container/wsm-${{ matrix.servicio }}" \
+            -f log_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" > /dev/null
+          tag="${{ matrix.servicio }}-v${{ steps.version.outputs.version }}"
+          if ! git rev-parse "$tag" >/dev/null 2>&1; then git tag "$tag" && git push origin "$tag"; fi
+          echo "### ${{ matrix.servicio }} ${{ steps.version.outputs.version }} desplegado en production" >> $GITHUB_STEP_SUMMARY
+      - name: Cerrar incidencias abiertas del servicio (servicio restaurado)
+        run: |
+          for n in $(gh api "repos/${{ github.repository }}/issues?labels=incidente,${{ matrix.servicio }}&state=open" --jq '.[].number'); do
+            gh api repos/${{ github.repository }}/issues/$n/comments \
+              -f body="Servicio restaurado con el despliegue ${{ steps.despliegue.outputs.id }} (${{ matrix.servicio }} ${{ steps.version.outputs.version }}, commit ${{ github.sha }}). Cierro la incidencia." > /dev/null
+            gh api -X PATCH repos/${{ github.repository }}/issues/$n -f state=closed -f state_reason=completed > /dev/null
+            echo "Incidencia #$n cerrada" >> $GITHUB_STEP_SUMMARY
+          done
+      - name: Si falla, marcar el despliegue y abrir incidencia
+        if: failure() && steps.despliegue.outputs.id != ''
+        run: |
+          gh api repos/${{ github.repository }}/deployments/${{ steps.despliegue.outputs.id }}/statuses \
+            -f state=failure -f log_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" > /dev/null
+          for l in incidente ${{ matrix.servicio }}; do gh api repos/${{ github.repository }}/labels -f name=$l > /dev/null 2>&1 || true; done
+          gh api repos/${{ github.repository }}/issues \
+            -f title="[Incidente] ${{ matrix.servicio }} no responde tras el despliegue ${{ steps.version.outputs.version }}" \
+            -f body="$(printf 'Alerta automática del pipeline de entrega.\n\n- Servicio: %s\n- Versión: %s\n- Despliegue: %s\n- SHA: %s\n- Ejecución: %s\n\nLa incidencia se cerrará sola cuando un despliegue posterior de este servicio pase la verificación.' \
+              '${{ matrix.servicio }}' '${{ steps.version.outputs.version }}' '${{ steps.despliegue.outputs.id }}' '${{ github.sha }}' \
+              '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}')" \
+            -f "labels[]=incidente" -f "labels[]=${{ matrix.servicio }}" > /dev/null

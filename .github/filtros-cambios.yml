@@ -1,0 +1,24 @@
+# Qué carpetas disparan la construcción de cada entregable (detección de cambios).
+# Un cambio en shared/ afecta a todos los servicios porque comparten modelos y DTO.
+shared: &shared
+  - 'shared/**'
+  - 'global.json'
+booking:
+  - *shared
+  - 'services/booking/**'
+spaces:
+  - *shared
+  - 'services/spaces/**'
+identity:
+  - *shared
+  - 'services/identity/**'
+audit:
+  - *shared
+  - 'services/audit/**'
+gateway:
+  - *shared
+  - 'services/gateway/**'
+pipeline:
+  - '.github/**'
+  - 'tools/**'
+  - 'quality/**'
