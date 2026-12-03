@@ -23,3 +23,10 @@ regex = '''(?i)"(?:secret|clientsecret|secretkey|apikey)"\s*:\s*"([^"]{8,})"'''
 secretGroup = 1
 path = '''(?i)appsettings.*\.json$'''
 keywords = ["secret", "apikey"]
+
+[rules.allowlist]
+
+regexTarget = "secret"
+
+regexes = ['''^<[^>]+>$''', '''^\$\{''']
+

@@ -53,6 +53,7 @@ builder.Services.AddDbContext<IdentityDbContext>(options =>
 
 // Configure JWT Authentication
 var jwtSettings = builder.Configuration.GetSection("JWT");
+// El secreto JWT se inyecta al desplegar con la variable de entorno JWT__Secret; si falta, el servicio no arranca.
 var secretKey = jwtSettings["Secret"] is { Length: > 0 } secretoJwt && !secretoJwt.StartsWith('<') ? secretoJwt : throw new InvalidOperationException("JWT__Secret no configurado: definir como variable de entorno");
 var issuer = jwtSettings["Issuer"] ?? "WorkSpaceManager";
 var audience = jwtSettings["Audience"] ?? "WorkSpaceManager-API";
