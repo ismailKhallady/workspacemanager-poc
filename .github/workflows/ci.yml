@@ -1,328 +1,301 @@
-name: CI/CD Pipeline
+# Integración continua de WorkSpaceManager.
+# Se ejecuta en cada pull request hacia main y la reutiliza el workflow de entrega (release.yml).
+# Cada job corre en su propia máquina virtual efímera de GitHub, así que las pruebas, el análisis
+# y la base de datos de integración están aislados entre sí y entre ramas.
+name: CI
 
 on:
-  push:
-    branches: [ main, develop ]
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      servicios:
+        description: Servicios .NET afectados por el cambio (JSON)
+        value: ${{ jobs.cambios.outputs.servicios }}
+
+permissions:
+  contents: read
+  security-events: write   # CodeQL publica sus resultados en la pestaña Security
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
-  DOTNET_VERSION: '8.0.x'
-  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
   DOTNET_NOLOGO: true
-  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
 
 jobs:
-  test:
-    name: Build and Test
+  # 1. Detectar qué entregables cambian para construir solo esos
+  cambios:
+    name: Detectar cambios
     runs-on: ubuntu-latest
-    
+    outputs:
+      servicios: ${{ steps.lista.outputs.servicios }}
+      integracion: ${{ steps.lista.outputs.integracion }}
+      base: ${{ steps.rango.outputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: rango
+        name: Calcular el rango de commits del cambio
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+            if [ -z "$base" ] || ! git cat-file -e "$base" 2>/dev/null; then base=$(git rev-parse HEAD~1); fi
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "Rango analizado: $base..${{ github.sha }}"
+      - uses: dorny/paths-filter@v3
+        id: filtro
+        with:
+          base: ${{ steps.rango.outputs.base }}
+          filters: .github/filtros-cambios.yml
+      - id: lista
+        name: Lista de servicios afectados
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          cambios = json.loads('${{ steps.filtro.outputs.changes }}')
+          servicios = [s for s in ["booking", "spaces", "identity", "audit", "gateway"] if s in cambios]
+          integracion = [s for s in servicios if os.path.isdir(f"services/{s}/tests/{s.capitalize()}.IntegrationTests")]
+          print("servicios=" + json.dumps(servicios))
+          print("integracion=" + json.dumps(integracion))
+          PY
+          cat "$GITHUB_OUTPUT"
+      - name: Resumen
+        run: |
+          echo "### Detección de cambios" >> $GITHUB_STEP_SUMMARY
+          echo "Filtros activados: \`${{ steps.filtro.outputs.changes }}\`" >> $GITHUB_STEP_SUMMARY
+
+  # 2. Revisión de secretos solo sobre los commits nuevos del cambio
+  secretos:
+    name: Revisión de secretos (gitleaks)
+    runs-on: ubuntu-latest
+    needs: cambios
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks sobre los commits del cambio
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 git /repo \
+            --config /repo/.gitleaks.toml --log-opts="${{ needs.cambios.outputs.base }}..${{ github.sha }}" \
+            --redact --report-format json --report-path /repo/gitleaks.json --no-banner --exit-code 2 || rc=$?
+          n=$(python3 -c "import json;print(len(json.load(open('gitleaks.json'))))")
+          echo "### Revisión de secretos" >> $GITHUB_STEP_SUMMARY
+          echo "Secretos nuevos en este cambio: **$n**" >> $GITHUB_STEP_SUMMARY
+          python3 -c "import json
+          for f in json.load(open('gitleaks.json')): print(f\"- {f['RuleID']} en \`{f['File']}\`:{f['StartLine']} (commit {f['Commit'][:7]})\")" >> $GITHUB_STEP_SUMMARY
+          exit ${rc:-0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gitleaks
+          path: gitleaks.json
+
+  # 3. Compilación y pruebas unitarias, un job aislado por servicio afectado
+  pruebas-unitarias:
+    name: Unitarias (${{ matrix.servicio }})
+    runs-on: ubuntu-latest
+    needs: cambios
+    if: needs.cambios.outputs.servicios != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        servicio: ${{ fromJson(needs.cambios.outputs.servicios) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - name: Compilar
+        run: dotnet build services/${{ matrix.servicio }}/src -c Release
+      - name: Pruebas unitarias con cobertura
+        run: |
+          shopt -s nullglob
+          proyectos=(services/${{ matrix.servicio }}/tests/*.UnitTests)
+          if [ ${#proyectos[@]} -eq 0 ]; then
+            echo "::warning::El servicio ${{ matrix.servicio }} todavía no tiene pruebas unitarias"
+            echo "Sin pruebas unitarias en ${{ matrix.servicio }}" >> $GITHUB_STEP_SUMMARY
+            exit 0
+          fi
+          for p in "${proyectos[@]}"; do
+            dotnet test "$p" -c Release --logger "trx;LogFileName=unitarias.trx" \
+              --collect:"XPlat Code Coverage" --results-directory resultados
+          done
+          python3 - <<'PY' >> $GITHUB_STEP_SUMMARY
+          import glob, xml.etree.ElementTree as ET
+          for f in glob.glob("resultados/*/coverage.cobertura.xml"):
+              r = ET.parse(f).getroot()
+              print(f"### Unitarias ${{ matrix.servicio }}\nCobertura de líneas: **{float(r.get('line-rate'))*100:.1f} %**")
+          for f in glob.glob("resultados/*.trx"):
+              c = ET.parse(f).getroot().find(".//{*}Counters")
+              print(f"Pruebas: {c.get('total')} ejecutadas, {c.get('passed')} correctas, {c.get('failed')} fallidas")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unitarias-${{ matrix.servicio }}
+          path: resultados/
+          if-no-files-found: ignore
+
+  # 4. Pruebas de integración contra un SQL Server efímero (contenedor de servicio)
+  pruebas-integracion:
+    name: Integración (${{ matrix.servicio }})
+    runs-on: ubuntu-latest
+    needs: cambios
+    if: needs.cambios.outputs.integracion != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        servicio: ${{ fromJson(needs.cambios.outputs.integracion) }}
     services:
       sqlserver:
         image: mcr.microsoft.com/mssql/server:2022-latest
         env:
-          SA_PASSWORD: YourStrong@Passw0rd
           ACCEPT_EULA: Y
-          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: Ci-${{ github.run_id }}-x9!   # contraseña de un solo uso, distinta en cada ejecución
         ports:
           - 1433:1433
-        options: >-
-          --health-cmd "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P YourStrong@Passw0rd -Q 'SELECT 1'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0  # Shallow clones should be disabled for better analysis
-    
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v4
-      with:
-        dotnet-version: ${{ env.DOTNET_VERSION }}
-    
-    - name: Cache NuGet packages
-      uses: actions/cache@v3
-      with:
-        path: ~/.nuget/packages
-        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
-        restore-keys: |
-          ${{ runner.os }}-nuget-
-    
-    - name: Restore dependencies
-      run: dotnet restore
-    
-    - name: Build solution
-      run: dotnet build --configuration Release --no-restore
-    
-    - name: Run unit tests
-      run: |
-        dotnet test src/Tests/Unit/HeadlessDMS.Tests.Unit \
-          --configuration Release \
-          --no-build \
-          --verbosity normal \
-          --collect:"XPlat Code Coverage" \
-          --results-directory ./TestResults/Unit \
-          --logger trx
-    
-    - name: Run integration tests
-      run: |
-        dotnet test src/Tests/Integration/HeadlessDMS.Tests.Integration \
-          --configuration Release \
-          --no-build \
-          --verbosity normal \
-          --collect:"XPlat Code Coverage" \
-          --results-directory ./TestResults/Integration \
-          --logger trx
-      env:
-        ConnectionStrings__DefaultConnection: "Server=localhost,1433;Database=HeadlessDMS_Test;User Id=sa;Password=YourStrong@Passw0rd;TrustServerCertificate=true;"
-        ConnectionStrings__Redis: "localhost:6379"
-    
-    - name: Merge coverage reports
-      run: |
-        dotnet tool install -g dotnet-reportgenerator-globaltool
-        reportgenerator \
-          -reports:"TestResults/**/coverage.cobertura.xml" \
-          -targetdir:"TestResults/Coverage" \
-          -reporttypes:"Cobertura;HtmlInline_AzurePipelines"
-    
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v3
-      with:
-        file: ./TestResults/Coverage/Cobertura.xml
-        flags: unittests
-        name: codecov-umbrella
-        fail_ci_if_error: false
-    
-    - name: Upload test results
-      uses: actions/upload-artifact@v3
-      if: always()
-      with:
-        name: test-results
-        path: TestResults/
-    
-    - name: Publish test results
-      uses: dorny/test-reporter@v1
-      if: always()
-      with:
-        name: Test Results
-        path: 'TestResults/**/*.trx'
-        reporter: dotnet-trx
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - name: Esperar a SQL Server
+        run: |
+          for i in $(seq 1 30); do (echo > /dev/tcp/localhost/1433) 2>/dev/null && sleep 5 && exit 0; sleep 2; done; exit 1
+      - name: Pruebas de integración
+        env:
+          WSM_SQL_CONNECTION: Server=localhost,1433;User Id=sa;Password=${{ format('Ci-{0}-x9!', github.run_id) }};TrustServerCertificate=True
+        run: |
+          for p in services/${{ matrix.servicio }}/tests/*.IntegrationTests; do
+            dotnet test "$p" -c Release --logger "trx;LogFileName=integracion.trx" --results-directory resultados
+          done
+          python3 - <<'PY' >> $GITHUB_STEP_SUMMARY
+          import glob, xml.etree.ElementTree as ET
+          for f in glob.glob("resultados/*.trx"):
+              c = ET.parse(f).getroot().find(".//{*}Counters")
+              print(f"### Integración ${{ matrix.servicio }} (SQL Server 2022)\nPruebas: {c.get('total')} ejecutadas, {c.get('passed')} correctas, {c.get('failed')} fallidas")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integracion-${{ matrix.servicio }}
+          path: resultados/
 
-  security:
-    name: Security Scan
+  # 5. Control de calidad / clean code con analizadores de Roslyn y línea base
+  clean-code:
+    name: Clean code (${{ matrix.servicio }})
     runs-on: ubuntu-latest
-    needs: test
-    
+    needs: cambios
+    if: needs.cambios.outputs.servicios != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        servicio: ${{ fromJson(needs.cambios.outputs.servicios) }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v4
-      with:
-        dotnet-version: ${{ env.DOTNET_VERSION }}
-    
-    - name: Restore dependencies
-      run: dotnet restore
-    
-    - name: Run security scan
-      run: |
-        dotnet list package --vulnerable --include-transitive 2>&1 | tee security-scan.log
-        if grep -q "has the following vulnerable packages" security-scan.log; then
-          echo "Vulnerable packages found!"
-          exit 1
-        fi
-    
-    - name: Upload security scan results
-      uses: actions/upload-artifact@v3
-      if: always()
-      with:
-        name: security-scan
-        path: security-scan.log
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - name: Analizadores y comparación con la línea base
+        run: python3 tools/ci/clean_code.py ${{ matrix.servicio }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: clean-code-${{ matrix.servicio }}
+          path: clean-code-*.json
 
-  docker:
-    name: Docker Build
+  # 6. SAST con CodeQL
+  sast:
+    name: SAST (CodeQL)
     runs-on: ubuntu-latest
-    needs: test
-    
+    needs: cambios
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-    
-    - name: Build Docker image
-      uses: docker/build-push-action@v5
-      with:
-        context: .
-        file: ./Dockerfile
-        push: false
-        tags: headlessdms:latest
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-    
-    - name: Test Docker image
-      run: |
-        docker run --rm --entrypoint="" headlessdms:latest dotnet --version
-    
-    - name: Scan Docker image for vulnerabilities
-      uses: aquasecurity/trivy-action@master
-      with:
-        image-ref: 'headlessdms:latest'
-        format: 'sarif'
-        output: 'trivy-results.sarif'
-    
-    - name: Upload Trivy scan results
-      uses: github/codeql-action/upload-sarif@v2
-      if: always()
-      with:
-        sarif_file: 'trivy-results.sarif'
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: csharp
+          build-mode: none
+          queries: security-and-quality
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: csharp
 
-  quality:
-    name: Code Quality
+  # 7. SBOM, cambios en dependencias y vulnerabilidades nuevas
+  sbom:
+    name: SBOM y dependencias
     runs-on: ubuntu-latest
-    needs: test
-    
+    needs: cambios
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-    
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v4
-      with:
-        dotnet-version: ${{ env.DOTNET_VERSION }}
-    
-    - name: Cache SonarCloud packages
-      uses: actions/cache@v3
-      with:
-        path: ~/.sonar/cache
-        key: ${{ runner.os }}-sonar
-        restore-keys: ${{ runner.os }}-sonar
-    
-    - name: Install SonarCloud scanner
-      run: |
-        dotnet tool install --global dotnet-sonarscanner
-    
-    - name: Build and analyze
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-      run: |
-        if [ -n "${{ secrets.SONAR_TOKEN }}" ]; then
-          dotnet-sonarscanner begin \
-            /k:"manudocman" \
-            /o:"your-org" \
-            /d:sonar.login="${{ secrets.SONAR_TOKEN }}" \
-            /d:sonar.host.url="https://sonarcloud.io" \
-            /d:sonar.cs.opencover.reportsPaths="TestResults/**/coverage.opencover.xml"
-          
-          dotnet build --configuration Release
-          
-          dotnet test --configuration Release \
-            --collect:"XPlat Code Coverage" \
-            --results-directory ./TestResults \
-            -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover
-          
-          dotnet-sonarscanner end /d:sonar.login="${{ secrets.SONAR_TOKEN }}"
-        else
-          echo "SonarCloud token not configured, skipping analysis"
-        fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Preparar la rama base en otra carpeta
+        run: git worktree add ../base ${{ needs.cambios.outputs.base }}
+      - name: Compilar base y cambio (Syft lee los .deps.json de la compilación)
+        run: |
+          dotnet build WorkSpaceManager.sln -c Release
+          if [ -f ../base/WorkSpaceManager.sln ]; then (cd ../base && dotnet build WorkSpaceManager.sln -c Release) || true; fi
+      - name: Generar SBOM CycloneDX con Syft
+        run: |
+          for d in . ../base; do
+            n=$([ "$d" = "." ] && echo head || echo base)
+            # Solo entregables: dependencias NuGet resueltas (.deps.json) y acciones de GitHub usadas.
+            docker run --rm -v "$(realpath $d):/src" anchore/syft:v1.18.1 scan dir:/src \
+              --exclude './docs/**' --exclude './services/*/tests/**' \
+              --override-default-catalogers dotnet-deps-cataloger,github-actions-usage-cataloger \
+              -o cyclonedx-json=/src/sbom-$n.cdx.json -q
+          done
+          mv ../base/sbom-base.cdx.json .
+      - name: Comparar SBOM (detectar cambios en dependencias)
+        run: python3 tools/ci/sbom_diff.py sbom-base.cdx.json sbom-head.cdx.json --salida sbom-diff.json
+      - name: Vulnerabilidades nuevas (bloquea High/Critical)
+        run: |
+          python3 tools/ci/vulnerabilidades.py extraer WorkSpaceManager.sln vuln-head.json
+          if [ -f ../base/WorkSpaceManager.sln ]; then
+            (cd ../base && python3 $GITHUB_WORKSPACE/tools/ci/vulnerabilidades.py extraer WorkSpaceManager.sln $GITHUB_WORKSPACE/vuln-base.json)
+          else echo "[]" > vuln-base.json; fi
+          python3 tools/ci/vulnerabilidades.py comparar vuln-base.json vuln-head.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbom
+          path: |
+            sbom-*.cdx.json
+            sbom-diff.json
+            vuln-*.json
 
-  deploy-staging:
-    name: Deploy to Staging
+  # 8. Code churn del cambio y puntos calientes de los últimos 30 días
+  churn:
+    name: Code churn
     runs-on: ubuntu-latest
-    needs: [test, security, docker, quality]
-    if: github.ref == 'refs/heads/develop'
-    environment: staging
-    
+    needs: cambios
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Deploy to staging
-      run: |
-        echo "Deploying to staging environment..."
-        # Add your staging deployment commands here
-        # Example: kubectl apply -f k8s/ --namespace=headlessdms-staging
-
-  deploy-production:
-    name: Deploy to Production
-    runs-on: ubuntu-latest
-    needs: [test, security, docker, quality]
-    if: github.ref == 'refs/heads/main'
-    environment: production
-    
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Deploy to production
-      run: |
-        echo "Deploying to production environment..."
-        # Add your production deployment commands here
-        # Example: kubectl apply -f k8s/ --namespace=headlessdms-production
-
-  release:
-    name: Create Release
-    runs-on: ubuntu-latest
-    needs: [test, security, docker, quality]
-    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')
-    
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-    
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v4
-      with:
-        dotnet-version: ${{ env.DOTNET_VERSION }}
-    
-    - name: Build release artifacts
-      run: |
-        dotnet publish src/Services/RepositoryService \
-          --configuration Release \
-          --output ./artifacts/RepositoryService \
-          --self-contained false
-    
-    - name: Create release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: v${{ github.run_number }}
-        release_name: Release v${{ github.run_number }}
-        body: |
-          ## Changes in this Release
-          
-          ${{ github.event.head_commit.message }}
-          
-          ## Artifacts
-          
-          - Docker image: `headlessdms:v${{ github.run_number }}`
-          - Kubernetes manifests: Available in `k8s/` directory
-          
-          ## Installation
-          
-          See [README.md](README.md) for installation instructions.
-        draft: false
-        prerelease: false
-
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Churn del cambio
+        run: python3 tools/ci/churn.py --rango ${{ needs.cambios.outputs.base }}..${{ github.sha }} --salida churn-cambio.json --resumen $GITHUB_STEP_SUMMARY
+      - name: Churn de los últimos 30 días
+        run: python3 tools/ci/churn.py --dias 30 --salida churn-30d.json --resumen $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: churn
+          path: churn-*.json

@@ -1,0 +1,22 @@
+name: Incidente en producción
+description: Caída o degradación de un servicio en producción (cuenta para el MTTR y el CFR)
+title: "[Incidente] "
+labels: [incidente]
+body:
+  - type: dropdown
+    id: servicio
+    attributes:
+      label: Servicio afectado
+      options: [booking, spaces, identity, audit, gateway]
+    validations:
+      required: true
+  - type: input
+    id: sha
+    attributes:
+      label: SHA o versión desplegada que lo causó (si se conoce)
+  - type: textarea
+    id: impacto
+    attributes:
+      label: Qué está fallando y desde cuándo
+    validations:
+      required: true

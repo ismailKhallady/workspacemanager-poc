@@ -22,9 +22,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\Shared\Models\Models.csproj" />
-    <ProjectReference Include="..\..\Shared\DTOs\DTOs.csproj" />
-    <ProjectReference Include="..\..\Shared\Common\Common.csproj" />
+    <ProjectReference Include="..\..\..\shared\Models\Models.csproj" />
+    <ProjectReference Include="..\..\..\shared\DTOs\DTOs.csproj" />
+    <ProjectReference Include="..\..\..\shared\Common\Common.csproj" />
   </ItemGroup>
 
 </Project>
