@@ -86,6 +86,10 @@ jobs:
           pw="Prod-${{ github.run_id }}-z7!"
           docker run -d --name sql --network prod -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$pw" mcr.microsoft.com/mssql/server:2022-latest
           sleep 20
+          # Aprovisionar la base de datos del entorno: identity y audit no la crean al arrancar
+          sqlcmd="/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P $pw -C"
+          for i in $(seq 1 30); do docker exec sql $sqlcmd -Q "SELECT 1" > /dev/null 2>&1 && break; sleep 2; done
+          docker exec sql $sqlcmd -b -Q "IF DB_ID('WorkSpaceManager') IS NULL CREATE DATABASE WorkSpaceManager"
           docker run -d --name app --network prod -p 8080:8080 \
             -e ConnectionStrings__DefaultConnection="Server=sql;Database=WorkSpaceManager;User Id=sa;Password=$pw;TrustServerCertificate=True" \
             -e Keycloak__Authority=http://keycloak:8080 \
